@@ -33,6 +33,10 @@ use soroban_sdk::{
 const DAY_LEDGERS: u32 = 17_280; // ~1 day
 const BUMP_EXTEND: u32 = 2_592_000; // ~150 days
 const BUMP_THRESHOLD: u32 = BUMP_EXTEND - DAY_LEDGERS;
+/// `Unlocked(addr, id)` is written once and is tiny, so it gets the longest TTL the network
+/// allows instead of the normal write bump (#150). Re-unlocking replaces and re-extends it.
+const UNLOCK_EXTEND: u32 = 3_110_400; // max_entry_ttl (~180 days)
+const UNLOCK_THRESHOLD: u32 = UNLOCK_EXTEND - DAY_LEDGERS;
 
 pub const TRACK_SOCIAL: u32 = 0; // clout (vouches)
 pub const TRACK_EARNED: u32 = 1; // cashable (verified quests)
@@ -231,6 +235,32 @@ impl GateContract {
         out
     }
 
+    /// Permissionless keeper entrypoint (#150): top up the gate-table entries that are only
+    /// ever read. `bump-ttl.sh` calls it on a schedule, so a stable gate list does not
+    /// archive. `unlock` extends the gate it opens; this covers `GateIds` and every gate,
+    /// including a composite gate's rules and version.
+    pub fn bump_config(env: Env) {
+        if env.storage().persistent().has(&DataKey::GateIds) {
+            Self::bump(&env, &DataKey::GateIds);
+        }
+        let ids: Vec<u32> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::GateIds)
+            .unwrap_or_else(|| Vec::new(&env));
+        for id in ids.iter() {
+            for key in [
+                DataKey::Gate(id),
+                DataKey::GateRules(id),
+                DataKey::GateVersion(id),
+            ] {
+                if env.storage().persistent().has(&key) {
+                    Self::bump(&env, &key);
+                }
+            }
+        }
+    }
+
     /// Every gate (inactive ones included, in `get_gates` order) with whether `addr` passes
     /// it and holds a current unlock of it — the whole perks screen in one simulation.
     /// Reputation is read at most once per track for the call, and not at all for a track
@@ -316,10 +346,20 @@ impl GateContract {
             version: Self::version(&env, id),
             ledger: env.ledger().sequence(),
         };
+        // The unlock is the main read path for a stable gate: top the gate (and a composite
+        // gate's rules and version) up so a gate nobody edits does not archive (#150).
+        Self::bump(&env, &DataKey::Gate(id));
+        for key in [DataKey::GateRules(id), DataKey::GateVersion(id)] {
+            if env.storage().persistent().has(&key) {
+                Self::bump(&env, &key);
+            }
+        }
+        let unlock_key = DataKey::Unlocked(caller.clone(), id);
+        env.storage().persistent().set(&unlock_key, &record);
+        // Written once and tiny: give it the longest TTL the network allows.
         env.storage()
             .persistent()
-            .set(&DataKey::Unlocked(caller.clone(), id), &record);
-        Self::bump(&env, &DataKey::Unlocked(caller.clone(), id));
+            .extend_ttl(&unlock_key, UNLOCK_THRESHOLD, UNLOCK_EXTEND);
         env.events()
             .publish((symbol_short!("unlocked"), caller), id);
     }

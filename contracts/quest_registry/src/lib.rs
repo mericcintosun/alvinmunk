@@ -392,6 +392,13 @@ impl QuestRegistryContract {
         if !quest.active {
             panic_with_error!(&env, Error::QuestInactive);
         }
+        // An award is the main read path for a stable quest: top its config up so a quest
+        // nobody edits does not archive (#150). A revert rolls the extension back.
+        env.storage().persistent().extend_ttl(
+            &DataKey::Quest(quest_id),
+            BUMP_THRESHOLD,
+            BUMP_EXTEND,
+        );
 
         // Replay guard: check-and-set atomically, once ever or once per period.
         let claim_key = Self::claim_key(&env, quest_id, &recipient, period);
