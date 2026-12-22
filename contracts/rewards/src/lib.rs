@@ -352,6 +352,32 @@ impl RewardsContract {
             .unwrap_or(false)
     }
 
+    /// Permissionless keeper entrypoint (#150): top up the reward-table entries that are
+    /// only ever read. `bump-ttl.sh` calls it on a schedule, so a table nobody edits does
+    /// not archive. `claim_reward` extends the row it pays; this covers `RewardIds` and
+    /// every row, its supply counters and its streak gate.
+    pub fn bump_config(env: Env) {
+        if env.storage().persistent().has(&DataKey::RewardIds) {
+            Self::bump(&env, &DataKey::RewardIds);
+        }
+        let ids: Vec<u32> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::RewardIds)
+            .unwrap_or_else(|| Vec::new(&env));
+        for id in ids.iter() {
+            for key in [
+                DataKey::Reward(id),
+                DataKey::RewardStats(id),
+                DataKey::RewardStreak(id),
+            ] {
+                if env.storage().persistent().has(&key) {
+                    Self::bump(&env, &key);
+                }
+            }
+        }
+    }
+
     /// One-call reward status view for a wallet: every row of `get_rewards` with
     /// `claimed`, `eligible` and the `reason` it can't be claimed, plus today's remaining
     /// treasury budget in stroops (`-1` = no daily cap).
@@ -431,6 +457,9 @@ impl RewardsContract {
         if !entry.active {
             panic_with_error!(&env, Error::RewardInactive);
         }
+        // A claim is the main read path for a stable row: top its TTL up so a reward
+        // nobody edits does not archive (#150). A revert rolls the extension back.
+        Self::bump(&env, &DataKey::Reward(reward_id));
 
         let key = DataKey::RewardClaimed(reward_id, to.clone());
         if env.storage().persistent().get(&key).unwrap_or(false) {
@@ -676,9 +705,13 @@ impl RewardsContract {
     fn save_stats(env: &Env, reward_id: u32, stats: &RewardStats) {
         let key = DataKey::RewardStats(reward_id);
         env.storage().persistent().set(&key, stats);
+        Self::bump(env, &key);
+    }
+
+    fn bump(env: &Env, key: &DataKey) {
         env.storage()
             .persistent()
-            .extend_ttl(&key, BUMP_THRESHOLD, BUMP_EXTEND);
+            .extend_ttl(key, BUMP_THRESHOLD, BUMP_EXTEND);
     }
 
     fn is_paused(env: &Env) -> bool {

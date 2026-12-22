@@ -1569,6 +1569,60 @@ fn writes_extend_reward_entries_to_bump_extend() {
     }
 }
 
+/// Test-only: keep a contract's instance entry alive across the long ledger jumps below.
+/// Instance storage is extended by the ops keeper, not by the contracts (#65).
+fn keep_instance_alive(f: &Fixture, id: &Address) {
+    f.env.as_contract(id, || {
+        f.env
+            .storage()
+            .instance()
+            .extend_ttl(BUMP_THRESHOLD, BUMP_EXTEND);
+    });
+}
+
+/// #150: a stable reward table is exactly the one nobody edits. A claim tops up the row it
+/// pays, and the keeper's permissionless `bump_config` keeps the id list and the rows
+/// nothing writes readable past the TTL the last admin edit gave them.
+#[test]
+fn regular_use_keeps_the_reward_table_readable() {
+    for ttls in [TESTNET_TTLS, MAINNET_TTLS] {
+        let f = setup_with_ttls(ttls);
+        let user = earner(&f, 100);
+        f.rewards.add_reward(&1u32, &50u64, &200i128);
+        f.rewards.add_reward(&2u32, &50u64, &200i128);
+        keep_instance_alive(&f, &f.rewards_id);
+
+        // A claim is regular use: it tops the row it pays back up.
+        f.rewards.claim_reward(&user, &1u32);
+        assert_eq!(ttl(&f, &DataKey::Reward(1)), BUMP_EXTEND);
+
+        // ~100 days later only the keeper has run: it covers the id list and the rows
+        // nothing writes.
+        f.env
+            .ledger()
+            .with_mut(|l| l.sequence_number += DAY_LEDGERS * 100);
+        f.rewards.bump_config();
+        for key in [
+            DataKey::RewardIds,
+            DataKey::Reward(1),
+            DataKey::Reward(2),
+            DataKey::RewardStats(1),
+        ] {
+            assert_eq!(ttl(&f, &key), BUMP_EXTEND);
+        }
+
+        // 80 days later the admin's original 150-day TTL is long gone. The table still reads.
+        keep_instance_alive(&f, &f.rewards_id);
+        f.env
+            .ledger()
+            .with_mut(|l| l.sequence_number += DAY_LEDGERS * 80);
+        let table = f.rewards.get_rewards();
+        assert_eq!(table.len(), 2);
+        assert_eq!(table.get(0).unwrap().id, 1);
+        assert_eq!(table.get(1).unwrap().id, 2);
+    }
+}
+
 /// The per-day payout counter is temporary and lives ~2 days, not the persistent target
 /// (which is past max_entry_ttl when doubled, and would trap the claim).
 #[test]

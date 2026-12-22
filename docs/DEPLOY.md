@@ -183,7 +183,7 @@ Confirm: open `https://<your-deploy>/api/health` and walk through onboarding on 
 2. `apps/web/.env.local`, when its `NEXT_PUBLIC_STELLAR_NETWORK` is the network the script runs on;
 3. [`deployments/testnet.json`](../deployments/testnet.json), the committed live testnet deployment (the README table). `scripts/redeploy-all.sh` rewrites it.
 
-A missing or malformed id stops the script with exit code 2 and names the variable, before any network call. `bump-ttl.sh` also accepts `REPUTATION`, `QUEST` and `REWARDS`, but only all three together. `node scripts/lib/env.mjs` prints the resolved values as `NEXT_PUBLIC_*=…` lines. Offline tests: `node --test scripts/lib/env.test.mjs scripts/status.test.mjs` and `bash scripts/bump-ttl.test.sh`.
+A missing or malformed id stops the script with exit code 2 and names the variable, before any network call. `bump-ttl.sh` also accepts `REPUTATION`, `QUEST`, `REWARDS` and `GATE`, but only all four together; it extends each contract's instance and WASM TTL and calls the permissionless `bump_config` on the rewards and gate contracts to top up the entries that are only read between admin edits. `node scripts/lib/env.mjs` prints the resolved values as `NEXT_PUBLIC_*=…` lines. Offline tests: `node --test scripts/lib/env.test.mjs scripts/status.test.mjs` and `bash scripts/bump-ttl.test.sh`.
 
 ---
 

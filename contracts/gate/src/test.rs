@@ -220,13 +220,13 @@ fn writes_extend_gate_entries_to_bump_extend() {
             .create_gate(&1u32, &TRACK_EARNED, &30u64, &String::from_str(&f.env, "a"));
         f.rep.award_xp(&f.attester, &user, &2u32, &50u64);
         f.gate.unlock(&user, &1u32);
-        for key in [
-            DataKey::Gate(1),
-            DataKey::GateIds,
-            DataKey::Unlocked(user.clone(), 1),
-        ] {
+        for key in [DataKey::Gate(1), DataKey::GateIds] {
             assert_eq!(ttl(&f, &key), BUMP_EXTEND);
         }
+        assert_eq!(
+            ttl(&f, &DataKey::Unlocked(user.clone(), 1)),
+            UNLOCK_EXTEND - 1
+        ); // network max clamps one ledger
 
         // Days later, an admin edit tops the gate back up.
         f.env
@@ -234,6 +234,70 @@ fn writes_extend_gate_entries_to_bump_extend() {
             .with_mut(|l| l.sequence_number += DAY_LEDGERS * 3);
         f.gate.set_gate_active(&1u32, &false);
         assert_eq!(ttl(&f, &DataKey::Gate(1)), BUMP_EXTEND);
+    }
+}
+
+/// Test-only: keep a contract's instance entry alive across the long ledger jumps below.
+/// Instance storage is extended by the ops keeper, not by the contracts (#65).
+fn keep_instance_alive(f: &Fixture, id: &Address) {
+    f.env.as_contract(id, || {
+        f.env
+            .storage()
+            .instance()
+            .extend_ttl(BUMP_THRESHOLD, BUMP_EXTEND);
+    });
+}
+
+/// #150: unlocking is the read path that keeps a stable gate alive. Regular unlocks plus
+/// the keeper's permissionless `bump_config` keep the gate list and composite rules
+/// readable past the TTL the last admin edit gave them.
+#[test]
+fn regular_use_keeps_gate_config_readable() {
+    for ttls in [TESTNET_TTLS, MAINNET_TTLS] {
+        let f = setup_with_ttls(ttls);
+        let user = Address::generate(&f.env);
+        f.rep.award_xp(&f.attester, &user, &2u32, &50u64);
+        f.gate.create_gate(
+            &1u32,
+            &TRACK_EARNED,
+            &30u64,
+            &String::from_str(&f.env, "stable"),
+        );
+        composite(
+            &f,
+            2,
+            &[rule(TRACK_EARNED, 10)],
+            RuleMode::AllOf,
+            "composite",
+        );
+        keep_instance_alive(&f, &f.gate.address);
+        keep_instance_alive(&f, &f.rep.address);
+
+        // ~100 days on, an unlock tops its gate back up and writes a long-lived record.
+        f.env
+            .ledger()
+            .with_mut(|l| l.sequence_number += DAY_LEDGERS * 100);
+        f.gate.unlock(&user, &1u32);
+        assert_eq!(ttl(&f, &DataKey::Gate(1)), BUMP_EXTEND);
+        assert_eq!(
+            ttl(&f, &DataKey::Unlocked(user.clone(), 1)),
+            UNLOCK_EXTEND - 1
+        ); // network max clamps one ledger
+
+        // The keeper covers the id list, the gate nothing opens and composite rules.
+        f.gate.bump_config();
+        for key in [DataKey::GateIds, DataKey::Gate(2), DataKey::GateRules(2)] {
+            assert_eq!(ttl(&f, &key), BUMP_EXTEND);
+        }
+
+        // 80 days later the admin's original 150-day TTL is long gone. Reads still work.
+        keep_instance_alive(&f, &f.gate.address);
+        f.env
+            .ledger()
+            .with_mut(|l| l.sequence_number += DAY_LEDGERS * 80);
+        assert_eq!(f.gate.get_gates().len(), 2);
+        assert!(f.gate.is_unlocked(&user, &1u32));
+        assert!(f.gate.get_gate_rules(&2u32).is_some());
     }
 }
 

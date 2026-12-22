@@ -4,7 +4,7 @@
 //! on-chain attester auth) and the on-chain `recipient.require_auth()` ownership proof.
 extern crate std;
 use super::*;
-use alvinmunk_reputation::{ReputationContract, ReputationContractClient};
+use alvinmunk_reputation::{DataKey as RepDataKey, ReputationContract, ReputationContractClient};
 use ed25519_dalek::{Signer, SigningKey};
 use proptest::prelude::*;
 use soroban_sdk::{
@@ -999,6 +999,65 @@ fn writes_extend_quest_entries_to_bump_extend() {
             BUMP_EXTEND - DAY_LEDGERS * 3
         );
     }
+}
+
+/// Test-only: keep a contract's instance entry alive across the long ledger jumps below.
+/// Instance storage is extended by the ops keeper, not by the contracts (#65).
+fn keep_instance_alive(f: &Fixture, id: &Address) {
+    f.env.as_contract(id, || {
+        f.env
+            .storage()
+            .instance()
+            .extend_ttl(BUMP_THRESHOLD, BUMP_EXTEND);
+    });
+}
+
+/// Test-only: Reputation's issuer allowlist is not extended on write (#66/#67), so top it
+/// up by hand to keep this test about the quest config (#150).
+fn keep_rep_attester_alive(f: &Fixture) {
+    f.env.as_contract(&f.rep.address, || {
+        f.env.storage().persistent().extend_ttl(
+            &RepDataKey::Attester(f.quest.address.clone()),
+            BUMP_THRESHOLD,
+            BUMP_EXTEND,
+        );
+    });
+}
+
+/// #150: awarding is the read path that keeps a stable quest's config alive. Move past the
+/// 150-day TTL the last `create_quest` gave it and the next award must still find it.
+#[test]
+fn awards_keep_the_quest_config_readable() {
+    // Mainnet's 120-day minimum keeps the un-extended attester allowlist alive across the
+    // jump; those allowlists are #66/#67, not this issue.
+    let f = setup_with_ttls(MAINNET_TTLS);
+    let first = Address::generate(&f.env);
+    let second = Address::generate(&f.env);
+    f.quest.create_quest(&1u32, &2u32, &50u64);
+    f.quest.set_quest_attester(&1u32, &f.attester_pub);
+    keep_instance_alive(&f, &f.quest.address);
+    keep_instance_alive(&f, &f.rep.address);
+
+    // ~100 days on, a normal award tops the quest it reads back up.
+    f.env
+        .ledger()
+        .with_mut(|l| l.sequence_number += DAY_LEDGERS * 100);
+    award(&f, &f.attester_sk, 1, &first);
+    assert_eq!(ttl(&f, &DataKey::Quest(1)), BUMP_EXTEND);
+
+    // Refresh the quest's attester binding (its own admin write path), top up the
+    // out-of-scope Reputation allowlist by hand, keep the instances alive, then move past
+    // the quest's old TTL.
+    f.quest.set_quest_attester(&1u32, &f.attester_pub);
+    keep_rep_attester_alive(&f);
+    keep_instance_alive(&f, &f.quest.address);
+    keep_instance_alive(&f, &f.rep.address);
+    f.env
+        .ledger()
+        .with_mut(|l| l.sequence_number += DAY_LEDGERS * 60);
+
+    // The second award reads Quest(1) where it used to be archived.
+    award(&f, &f.attester_sk, 1, &second);
 }
 
 // --- Quest-scoped attester keys ---
